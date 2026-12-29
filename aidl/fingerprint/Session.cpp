@@ -18,6 +18,7 @@ void onClientDeath(void* cookie) {
     Session* session = static_cast<Session*>(cookie);
     if (session && !session->isClosed()) {
         session->close();
+        session->abort();
     }
 }
 
@@ -245,6 +246,18 @@ ndk::ScopedAStatus Session::cancel() {
     return ndk::ScopedAStatus::fromServiceSpecificError(ret);
 }
 
+// Stops whatever a client that died left running. The module would otherwise not
+// start the operations of the next session. Must be called after close(), so that
+// the cancellation isn't reported.
+void Session::abort() {
+    std::lock_guard lock(mCancelMutex);
+    mLockoutPending = false;
+    int ret = cancelModule();
+    if (ret != 0) {
+        ALOGE("Failed to cancel the operation of a dead client: %d", ret);
+    }
+}
+
 // Must be called with mCancelMutex held, and never from notify(): modules may wait
 // for the thread that notifies to finish.
 int Session::cancelModule() {
@@ -408,17 +421,21 @@ void Session::lockoutTimerExpired(uint32_t timerId) {
         std::lock_guard lock(mLockoutMutex);
         // Aborted, and maybe replaced by a newer timer.
         if (timerId != mLockoutTimerId) return;
+        mLockoutTracker.reset(false);
+        abortLockoutTimerLocked();
     }
-    if (!mClosed) clearLockout(false);
+    // Also if the session was closed: the framework keeps the lockouts of the other
+    // users, and doesn't end them by itself.
+    mCb->onLockoutCleared();
 }
 
 void Session::notify(const fingerprint_msg_t* msg) {
     // const uint64_t devId = reinterpret_cast<uint64_t>(mDevice);
     // The authentication is over, even if the module still has to be stopped. The
-    // framework gets a lockout instead of the cancellation.
+    // framework gets the lockout instead of the cancellation or any other error.
     if (mLockoutPending &&
         (msg->type == FINGERPRINT_ACQUIRED || msg->type == FINGERPRINT_AUTHENTICATED ||
-         (msg->type == FINGERPRINT_ERROR && msg->data.error == FINGERPRINT_ERROR_CANCELED))) {
+         msg->type == FINGERPRINT_ERROR)) {
         ALOGD("Locked out, ignoring message %d", msg->type);
         return;
     }
@@ -554,6 +571,8 @@ void Session::notify(const fingerprint_msg_t* msg) {
             mCb->onAuthenticatorIdInvalidated(msg->data.authenticator.id);
         } break;
         case FINGERPRINT_RESET_LOCKOUT: {
+            // Not a strong authentication, resetLockout() handles those by itself.
+            if (mLockoutPending) break;
             ALOGD("onLockoutCleared");
             clearLockout(true);
         } break;
