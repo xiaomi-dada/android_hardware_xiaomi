@@ -12,6 +12,10 @@
 #include <android/log.h>
 #include <hardware/hardware.h>
 #include <log/log.h>
+
+#include <atomic>
+#include <mutex>
+
 #ifndef IMPL_V2
 #include "fingerprint.h"
 #else
@@ -72,7 +76,7 @@ class Session : public BnSession {
   private:
     fingerprint_device_t* mDevice;
     LockoutTracker mLockoutTracker;
-    bool mClosed = false;
+    std::atomic<bool> mClosed = false;
 
     // static ndk::ScopedAStatus ErrorFilter(int32_t error);
     static Error VendorErrorFilter(int32_t error, int32_t* vendorCode);
@@ -80,12 +84,24 @@ class Session : public BnSession {
 
     bool checkSensorLockout();
     void clearLockout(bool clearAttemptCounter);
-    void startLockoutTimer(int64_t timeout);
-    void lockoutTimerExpired();
+    void startLockoutTimerLocked(int64_t timeout);
+    void abortLockoutTimerLocked();
+    void lockoutTimerExpired(uint32_t timerId);
 
-    // lockout timer
+    int cancelModule();
+    void stopLockedOutAuthentication();
+
+    // Serializes the cancellations of the framework with those of a lockout. It is
+    // held while the module cancels, so notify() must not take it.
+    std::mutex mCancelMutex;
+    // An authentication led to a lockout that is yet to be reported.
+    std::atomic<bool> mLockoutPending = false;
+
+    // Protects the lockout tracker and timer.
+    std::mutex mLockoutMutex;
     bool mIsLockoutTimerStarted = false;
-    bool mIsLockoutTimerAborted = false;
+    // Identifies the current timer, older ones are aborted.
+    uint32_t mLockoutTimerId = 0;
 
     // The user ID for which this session was created.
     int32_t mUserId;

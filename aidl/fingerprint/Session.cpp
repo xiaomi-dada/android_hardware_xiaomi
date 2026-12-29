@@ -79,7 +79,13 @@ ndk::ScopedAStatus Session::enroll(const HardwareAuthToken& hat,
 
 ndk::ScopedAStatus Session::authenticate(int64_t operationId,
                                          std::shared_ptr<ICancellationSignal>* out) {
-    checkSensorLockout();
+    *out = SharedRefBase::make<CancellationSignal>(this);
+
+    // The framework ends the operation on a lockout, without canceling it.
+    if (checkSensorLockout()) {
+        return ndk::ScopedAStatus::ok();
+    }
+
 #ifndef IMPL_V2
     int error = mDevice->authenticate(mDevice, operationId, mUserId);
 #else
@@ -90,7 +96,6 @@ ndk::ScopedAStatus Session::authenticate(int64_t operationId,
         mCb->onError(Error::UNABLE_TO_PROCESS, error);
     }
 
-    *out = SharedRefBase::make<CancellationSignal>(this);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -163,7 +168,6 @@ ndk::ScopedAStatus Session::resetLockout(const HardwareAuthToken& hat) {
 #endif
 
     clearLockout(true);
-    if (mIsLockoutTimerStarted) mIsLockoutTimerAborted = true;
 
     return ndk::ScopedAStatus::ok();
 }
@@ -229,18 +233,48 @@ ndk::ScopedAStatus Session::setIgnoreDisplayTouches(bool /*shouldIgnore*/) {
 }
 
 ndk::ScopedAStatus Session::cancel() {
-    if (mUdfpsHandler) {
-        mUdfpsHandler->cancel();
-    }
-
-    int ret = mDevice->cancel(mDevice);
+    std::lock_guard lock(mCancelMutex);
+    int ret = cancelModule();
 
     if (ret == 0) {
+        mLockoutPending = false;
         mCb->onError(Error::CANCELED, 0 /* vendorCode */);
         return ndk::ScopedAStatus::ok();
     }
 
     return ndk::ScopedAStatus::fromServiceSpecificError(ret);
+}
+
+// Must be called with mCancelMutex held, and never from notify(): modules may wait
+// for the thread that notifies to finish.
+int Session::cancelModule() {
+    if (mUdfpsHandler) {
+        mUdfpsHandler->cancel();
+    }
+
+    return mDevice->cancel(mDevice);
+}
+
+// On a lockout the framework considers the authentication finished, and goes on
+// with its next operation without canceling it. The module however keeps waiting
+// for a finger, and either doesn't start any other operation until then or
+// ignores it. Stop it before reporting the lockout.
+void Session::stopLockedOutAuthentication() {
+    std::lock_guard lock(mCancelMutex);
+    // The framework may have canceled the authentication in the meantime.
+    if (!mLockoutPending) return;
+
+    int ret = cancelModule();
+    if (ret != 0) {
+        ALOGE("Failed to cancel the locked out authentication: %d", ret);
+    }
+    mLockoutPending = false;
+
+    if (mClosed) return;
+    if (!checkSensorLockout()) {
+        // The lockout was already reset, but the authentication is over anyway.
+        mCb->onError(Error::CANCELED, 0 /* vendorCode */);
+    }
 }
 
 ndk::ScopedAStatus Session::close() {
@@ -321,47 +355,74 @@ AcquiredInfo Session::VendorAcquiredFilter(int32_t info, int32_t* vendorCode) {
 }
 
 bool Session::checkSensorLockout() {
-    LockoutTracker::LockoutMode lockoutMode = mLockoutTracker.getMode();
+    LockoutTracker::LockoutMode lockoutMode;
+    int64_t timeLeft = 0;
+    {
+        std::lock_guard lock(mLockoutMutex);
+        lockoutMode = mLockoutTracker.getMode();
+        if (lockoutMode == LockoutTracker::LockoutMode::kPermanent) {
+            abortLockoutTimerLocked();
+        } else if (lockoutMode == LockoutTracker::LockoutMode::kTimed) {
+            timeLeft = mLockoutTracker.getLockoutTimeLeft();
+            if (!mIsLockoutTimerStarted) startLockoutTimerLocked(timeLeft);
+        }
+    }
+
     if (lockoutMode == LockoutTracker::LockoutMode::kPermanent) {
         ALOGE("Fail: lockout permanent");
         mCb->onLockoutPermanent();
-        mIsLockoutTimerAborted = true;
         return true;
     }
     if (lockoutMode == LockoutTracker::LockoutMode::kTimed) {
-        int64_t timeLeft = mLockoutTracker.getLockoutTimeLeft();
         ALOGE("Fail: lockout timed: %ld", timeLeft);
         mCb->onLockoutTimed(timeLeft);
-        if (!mIsLockoutTimerStarted) startLockoutTimer(timeLeft);
         return true;
     }
     return false;
 }
 
 void Session::clearLockout(bool clearAttemptCounter) {
-    mLockoutTracker.reset(clearAttemptCounter);
+    {
+        std::lock_guard lock(mLockoutMutex);
+        mLockoutTracker.reset(clearAttemptCounter);
+        abortLockoutTimerLocked();
+    }
     mCb->onLockoutCleared();
 }
 
-void Session::startLockoutTimer(int64_t timeout) {
-    std::function<void()> action = std::bind(&Session::lockoutTimerExpired, this);
-    std::thread([timeout, action]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
-        action();
-    }).detach();
-
+void Session::startLockoutTimerLocked(int64_t timeout) {
     mIsLockoutTimerStarted = true;
+    std::thread([session = ref<Session>(), timeout, timerId = ++mLockoutTimerId]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+        session->lockoutTimerExpired(timerId);
+    }).detach();
 }
 
-void Session::lockoutTimerExpired() {
-    if (!mIsLockoutTimerAborted) clearLockout(false);
-
+void Session::abortLockoutTimerLocked() {
     mIsLockoutTimerStarted = false;
-    mIsLockoutTimerAborted = false;
+    mLockoutTimerId++;
+}
+
+void Session::lockoutTimerExpired(uint32_t timerId) {
+    {
+        std::lock_guard lock(mLockoutMutex);
+        // Aborted, and maybe replaced by a newer timer.
+        if (timerId != mLockoutTimerId) return;
+    }
+    if (!mClosed) clearLockout(false);
 }
 
 void Session::notify(const fingerprint_msg_t* msg) {
     // const uint64_t devId = reinterpret_cast<uint64_t>(mDevice);
+    // The authentication is over, even if the module still has to be stopped. The
+    // framework gets a lockout instead of the cancellation.
+    if (mLockoutPending &&
+        (msg->type == FINGERPRINT_ACQUIRED || msg->type == FINGERPRINT_AUTHENTICATED ||
+         (msg->type == FINGERPRINT_ERROR && msg->data.error == FINGERPRINT_ERROR_CANCELED))) {
+        ALOGD("Locked out, ignoring message %d", msg->type);
+        return;
+    }
+
     switch (msg->type) {
         case FINGERPRINT_ERROR: {
             int32_t vendorCode = 0;
@@ -431,14 +492,26 @@ void Session::notify(const fingerprint_msg_t* msg) {
                     mUdfpsHandler->onAuthenticationSucceeded();
                 }
                 mCb->onAuthenticationSucceeded(msg->data.authenticated.finger.fid, authToken);
+                std::lock_guard lock(mLockoutMutex);
                 mLockoutTracker.reset(true);
             } else {
                 if (mUdfpsHandler) {
                     mUdfpsHandler->onAuthenticationFailed();
                 }
                 mCb->onAuthenticationFailed();
-                mLockoutTracker.addFailedAttempt();
-                checkSensorLockout();
+
+                bool lockedOut;
+                {
+                    std::lock_guard lock(mLockoutMutex);
+                    mLockoutTracker.addFailedAttempt();
+                    lockedOut = mLockoutTracker.getMode() != LockoutTracker::LockoutMode::kNone;
+                }
+                if (lockedOut) {
+                    mLockoutPending = true;
+                    std::thread([session = ref<Session>()] {
+                        session->stopLockedOutAuthentication();
+                    }).detach();
+                }
             }
         } break;
         case FINGERPRINT_TEMPLATE_ENUMERATING: {
